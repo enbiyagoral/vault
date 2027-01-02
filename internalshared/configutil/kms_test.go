@@ -93,6 +93,9 @@ func Test_getEnvConfig(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.kms.Type == "huaweicloudkms" {
+				clearHuaweiCloudKMSEnv(t)
+			}
 			for envName, envVal := range tt.envVars {
 				t.Setenv(envName, envVal)
 			}
@@ -517,12 +520,84 @@ func TestMergeKMSEnvConfigAddrConformance(t *testing.T) {
 				Config: tc.kmsConfig,
 			}
 
+			if typ == "huaweicloudkms" {
+				clearHuaweiCloudKMSEnv(t)
+			}
 			for envName, envVal := range tc.envVars {
 				t.Setenv(envName, envVal)
 			}
 
 			require.NoError(t, mergeKMSEnvConfig(kms))
 			require.EqualValues(t, tc.expected, kms.Config)
+		})
+	}
+}
+
+// Wrapper v2.0.3 reads some of these variables even with WithDisallowEnvVars.
+func clearHuaweiCloudKMSEnv(t *testing.T) {
+	t.Helper()
+	for name := range HuaweiCloudKMSEnvVars {
+		t.Setenv(name, "")
+	}
+}
+
+func TestHuaweiCloudKMSEnvOverrides(t *testing.T) {
+	clearHuaweiCloudKMSEnv(t)
+	t.Setenv("HUAWEICLOUD_REGION", "env-region")
+	t.Setenv("HUAWEICLOUD_ACCESS_KEY", "example-ak")
+	t.Setenv("HUAWEICLOUD_SECRET_KEY", "example-sk")
+
+	for _, tc := range []struct {
+		name, vaultID, wrapperID, wantID string
+	}{
+		{"empty variables preserve file key", "", "", "file-key"},
+		{"Vault key ID", "vault-key", "", "vault-key"},
+		{"wrapper key ID", "", "wrapper-key", "wrapper-key"},
+		{"matching key IDs", "same-key", "same-key", "same-key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("VAULT_HUAWEICLOUDKMS_SEAL_KEY_ID", tc.vaultID)
+			t.Setenv("HUAWEICLOUDKMS_WRAPPER_KEY_ID", tc.wrapperID)
+			seals, err := ParseKMSes(`
+seal "huaweicloudkms" {
+  region     = "file-region"
+  project    = "file-project"
+  kms_key_id = "file-key"
+}`)
+			require.NoError(t, err)
+			require.Len(t, seals, 1)
+			require.NoError(t, mergeKMSEnvConfig(seals[0]))
+			require.Equal(t, map[string]string{
+				"region":     "env-region",
+				"project":    "file-project",
+				"kms_key_id": tc.wantID,
+				"access_key": "example-ak",
+				"secret_key": "example-sk",
+			}, seals[0].Config)
+		})
+	}
+}
+
+func TestHuaweiCloudKMSConfigurationErrors(t *testing.T) {
+	clearHuaweiCloudKMSEnv(t)
+
+	// Both errors occur before the wrapper creates an IAM or KMS client.
+	for _, tc := range []struct {
+		name, vaultID, missing string
+	}{
+		{"missing key ID", "", "kms_key_id"},
+		{"missing region", "vault-key", "region"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("VAULT_HUAWEICLOUDKMS_SEAL_KEY_ID", tc.vaultID)
+			kms := &KMS{Type: "huaweicloudkms"}
+			var keys []string
+			info := make(map[string]string)
+			wrapper, err := ConfigureWrapper(kms, &keys, &info, nil)
+			require.ErrorContains(t, err, tc.missing)
+			require.Nil(t, wrapper)
+			require.Empty(t, keys)
+			require.Empty(t, info)
 		})
 	}
 }
